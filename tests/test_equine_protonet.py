@@ -617,6 +617,64 @@ def test_train_model_refuses_a_support_size_below_two() -> None:
     assert model.temperature.item() == 0.5
 
 
+@pytest.mark.parametrize(
+    "way, episode_size, message",
+    [
+        (1, 1, "way must be between 2 and the number of classes"),
+        (0, 30, "way must be between 2 and the number of classes"),
+        (4, 30, "way must be between 2 and the number of classes"),
+        (3, 2, "episode_size must be at least way"),
+    ],
+)
+def test_train_model_refuses_a_way_or_episode_size_out_of_range(
+    way, episode_size, message
+) -> None:
+    torch.manual_seed(0)
+    dataset, _, _ = separable_dataset()
+    model = eq.EquineProtonet(
+        BasicEmbeddingModel(FEATURES, CLASSES), CLASSES, use_temperature=True
+    )
+    model.eval()
+    with torch.no_grad():
+        model.temperature.fill_(0.5)
+    before = [p.detach().clone() for p in model.parameters()]
+    with pytest.raises(ValueError, match=message):
+        model.train_model(
+            dataset,
+            num_episodes=1,
+            support_size=10,
+            way=way,
+            episode_size=episode_size,
+        )
+    assert all(torch.equal(b, p) for b, p in zip(before, model.parameters()))
+    assert len(model.model.support) == 0
+    assert not model.training
+    assert model.temperature.item() == 0.5
+
+
+def test_train_model_accepts_one_query_example_per_class() -> None:
+    torch.manual_seed(0)
+    dataset, _, _ = separable_dataset()
+    model = eq.EquineProtonet(BasicEmbeddingModel(FEATURES, CLASSES), CLASSES)
+    model.train_model(
+        dataset, num_episodes=2, support_size=10, way=CLASSES, episode_size=CLASSES
+    )
+    assert [len(rows) for rows in model.get_support().values()] == [10, 10, 10]
+
+
+@pytest.mark.parametrize("way, episode_size", [(1, 100), (3, 0)])
+def test_train_model_without_episodes_accepts_any_way_and_episode_size(
+    way, episode_size
+) -> None:
+    torch.manual_seed(0)
+    dataset, _, _ = separable_dataset()
+    model = eq.EquineProtonet(BasicEmbeddingModel(FEATURES, CLASSES), CLASSES)
+    model.train_model(
+        dataset, num_episodes=0, support_size=10, way=way, episode_size=episode_size
+    )
+    assert [len(rows) for rows in model.get_support().values()] == [10, 10, 10]
+
+
 def test_outlier_scores_refuse_equal_distances_and_keep_the_kdes() -> None:
     model, _, _ = _briefly_trained_protonet_with_data()
     kdes = dict(model.outlier_score_kde)
@@ -645,6 +703,18 @@ def test_load_refuses_a_class_with_one_support_example(tmp_path) -> None:
     torch.save(checkpoint, path)
     with pytest.raises(ValueError, match="holds 1 example\\(s\\) of class 0"):
         eq.EquineProtonet.load(path)
+
+
+def test_load_refuses_a_one_class_support(tmp_path) -> None:
+    model, _, _ = _briefly_trained_protonet_with_data()
+    checkpoint = model._to_checkpoint()
+    checkpoint["support"] = {0: checkpoint["support"][0]}
+    checkpoint["outlier_kde"] = {0: checkpoint["outlier_kde"][0]}
+    path = str(tmp_path / "one_class.eq")
+    torch.save(checkpoint, path)
+    for loader in (eq.EquineProtonet.load, eq.load_equine_model):
+        with pytest.raises(ValueError, match="support holds one class"):
+            loader(path)
 
 
 def test_save_refuses_an_untrained_model(tmp_path) -> None:
@@ -1081,3 +1151,140 @@ def test_update_support_draws_one_permutation_per_class(label_dtype, shift) -> N
         for label, rows in expected:
             assert torch.equal(support[label], rows)
         assert torch.equal(torch.get_rng_state(), state)
+
+
+def _one_class(dataset):
+    x, y = dataset[:]
+    keep = y == 0
+    return torch.utils.data.TensorDataset(x[keep], y[keep])
+
+
+@pytest.mark.parametrize("num_episodes", [0, 1])
+def test_train_model_refuses_one_class(num_episodes) -> None:
+    torch.manual_seed(0)
+    dataset, _, _ = separable_dataset()
+    model = eq.EquineProtonet(
+        BasicEmbeddingModel(FEATURES, CLASSES), CLASSES, use_temperature=True
+    )
+    model.eval()
+    with torch.no_grad():
+        model.temperature.fill_(0.5)
+    before = [p.detach().clone() for p in model.parameters()]
+    with pytest.raises(ValueError, match="dataset must hold at least 2 classes, got 1"):
+        model.train_model(
+            _one_class(dataset),
+            num_episodes=num_episodes,
+            support_size=10,
+            way=2,
+            episode_size=30,
+        )
+    assert all(torch.equal(b, p) for b, p in zip(before, model.parameters()))
+    assert len(model.model.support) == 0
+    assert not model.training
+    assert model.temperature.item() == 0.5
+
+
+LABEL_KINDS = ["fraction", "merged", "infinite", "nan", "column"]
+
+
+def _labels_of_kind(y: torch.Tensor, kind: str) -> tuple[torch.Tensor, str]:
+    """Labels 0, 1 and 2 turned into labels of ``kind``, and the refusal's words."""
+    if kind == "fraction":
+        return y.float() + 0.5, "must be whole numbers, got 0.5"
+    if kind == "merged":
+        return y.float() / 2, "must be whole numbers, got 0.5"
+    if kind == "infinite":
+        return torch.where(
+            y == 2, torch.inf, y.float()
+        ), "must be whole numbers, got inf"
+    if kind == "nan":
+        return torch.where(
+            y == 2, torch.nan, y.float()
+        ), "must be whole numbers, got nan"
+    return y.float()[:, None], r"must be 1-D, got shape \(\d+, 1\)"
+
+
+@pytest.mark.parametrize("labels", LABEL_KINDS)
+@pytest.mark.parametrize("num_episodes", [0, 1])
+def test_train_model_refuses_labels_that_are_not_1d_whole_numbers(
+    labels, num_episodes
+) -> None:
+    torch.manual_seed(0)
+    dataset, x, y = separable_dataset()
+    y, message = _labels_of_kind(y, labels)
+    model = eq.EquineProtonet(
+        BasicEmbeddingModel(FEATURES, CLASSES), CLASSES, use_temperature=True
+    )
+    model.eval()
+    with torch.no_grad():
+        model.temperature.fill_(0.5)
+    before = [p.detach().clone() for p in model.parameters()]
+    with pytest.raises(ValueError, match=f"dataset labels {message}"):
+        model.train_model(
+            torch.utils.data.TensorDataset(x, y),
+            num_episodes=num_episodes,
+            support_size=10,
+            way=2,
+            episode_size=30,
+        )
+    assert all(torch.equal(b, p) for b, p in zip(before, model.parameters()))
+    assert len(model.model.support) == 0
+    assert not model.training
+    assert model.temperature.item() == 0.5
+
+
+@pytest.mark.parametrize("trained", [False, True])
+def test_update_support_refuses_one_class(trained) -> None:
+    if trained:
+        model, x, y = _briefly_trained_protonet_with_data()
+    else:
+        torch.manual_seed(0)
+        _, x, y = separable_dataset()
+        model = eq.EquineProtonet(BasicEmbeddingModel(FEATURES, CLASSES), CLASSES)
+    support = {k: v.clone() for k, v in model.model.support.items()}
+    kde_labels = list(model.outlier_score_kde)
+    training = model.training
+    keep = y == 0
+    with pytest.raises(
+        ValueError, match="support_y must hold at least 2 classes, got 1"
+    ):
+        model.update_support(x[keep], y[keep].float(), calib_frac=0.2)
+    assert list(model.model.support) == list(support)
+    assert all(torch.equal(model.model.support[k], v) for k, v in support.items())
+    assert list(model.outlier_score_kde) == kde_labels
+    assert model.training == training
+
+
+@pytest.mark.parametrize("labels", LABEL_KINDS)
+@pytest.mark.parametrize("trained", [False, True])
+def test_update_support_refuses_labels_that_are_not_1d_whole_numbers(
+    labels, trained
+) -> None:
+    if trained:
+        model, x, y = _briefly_trained_protonet_with_data()
+    else:
+        torch.manual_seed(0)
+        _, x, y = separable_dataset()
+        model = eq.EquineProtonet(BasicEmbeddingModel(FEATURES, CLASSES), CLASSES)
+    y, message = _labels_of_kind(y, labels)
+    support = {k: v.clone() for k, v in model.model.support.items()}
+    kde_labels = list(model.outlier_score_kde)
+    training = model.training
+    with pytest.raises(ValueError, match=f"support_y {message}"):
+        model.update_support(x, y, calib_frac=0.2)
+    assert list(model.model.support) == list(support)
+    assert all(torch.equal(model.model.support[k], v) for k, v in support.items())
+    assert list(model.outlier_score_kde) == kde_labels
+    assert model.training == training
+
+
+def test_two_classes_train_and_update_support() -> None:
+    torch.manual_seed(0)
+    dataset, x, y = separable_dataset()
+    keep = y < 2
+    two = torch.utils.data.TensorDataset(x[keep], y[keep].float())
+    model = eq.EquineProtonet(BasicEmbeddingModel(FEATURES, CLASSES), CLASSES)
+    model.train_model(two, num_episodes=1, support_size=10, way=2, episode_size=30)
+    assert list(model.get_support()) == [0, 1]
+    model.update_support(x[keep], y[keep].float(), calib_frac=0.2)
+    assert list(model.get_support()) == [0, 1]

@@ -33,7 +33,9 @@ AOTI_ATOL = 1e-4  # AOTInductor fuses kernels, so it is looser than eager
 
 
 def train_equine_gp(random_dataset) -> tuple[eq.Equine, int, torch.Tensor]:
-    dataset, num_classes, X, embedding_model = use_basic_embedding_model(random_dataset)
+    dataset, num_classes, X, embedding_model, _ = use_basic_embedding_model(
+        random_dataset
+    )
     model = eq.EquineGP(embedding_model, num_classes, num_classes)
     optimizer = torch.optim.SGD(
         model.parameters(), lr=0.001, momentum=0.9, weight_decay=0.0001
@@ -44,14 +46,12 @@ def train_equine_gp(random_dataset) -> tuple[eq.Equine, int, torch.Tensor]:
 
 
 def train_equine_protonet(random_dataset) -> tuple[eq.Equine, int, torch.Tensor]:
-    dataset, num_classes, way = random_dataset
+    dataset, num_classes, train_kwargs = random_dataset
     X, _ = dataset.tensors
     num_deep_features = 32
     embed_model = BasicEmbeddingModel(X.shape[1], num_deep_features)
     model = eq.EquineProtonet(embed_model, num_deep_features)
-    model.train_model(
-        dataset, way=way, support_size=3, num_episodes=5, episode_size=512
-    )
+    model.train_model(dataset, num_episodes=5, **train_kwargs)
     model.eval()
     return model, num_classes, X
 

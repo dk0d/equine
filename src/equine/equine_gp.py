@@ -6,14 +6,21 @@ import math
 import sys
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence, Sized
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import icontract
 import torch
 from beartype import beartype
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import (
+    BatchSampler,
+    DataLoader,
+    Dataset,
+    RandomSampler,
+    SequentialSampler,
+    TensorDataset,
+)
 from torchmetrics.metric import Metric
 from tqdm import tqdm
 
@@ -120,6 +127,10 @@ class _RandomFourierFeatures(torch.nn.Module):
     A private class to generate random Fourier features for the embedding model.
     """
 
+    W: torch.Tensor
+    b: torch.Tensor
+    feature_scale: torch.Tensor
+
     def __init__(
         self, in_dim: int, num_random_features: int, feature_scale: float | None
     ) -> None:
@@ -207,6 +218,8 @@ class _Laplace(torch.nn.Module):
     """
     A private class to compute a Laplace approximation to a Gaussian Process (GP)
     """
+
+    random_matrix: torch.Tensor
 
     def __init__(
         self,
@@ -460,6 +473,54 @@ class _Laplace(torch.nn.Module):
         return pred, k
 
 
+_BATCH_DTYPES = frozenset(
+    {
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    }
+)
+
+
+def _row_major_batch(batch: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    """The tensors of ``batch``, each contiguous, with row-major strides."""
+    return [tensor.contiguous().view(-1).view(tensor.shape) for tensor in batch]
+
+
+def _batch_loader(dataset: Dataset[Any], batch_size: int, shuffle: bool) -> DataLoader:
+    """
+    ``DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)``.
+
+    A ``TensorDataset``, not a subclass, of strided, non-nested tensors with at most 4
+    dimensions and a dtype in ``_BATCH_DTYPES`` is read with one ``dataset[indices]``
+    per batch, with row-major strides; the batches and the random draws are those of
+    that ``DataLoader``.
+    """
+    if type(dataset) is TensorDataset and all(
+        tensor.layout == torch.strided
+        and not tensor.is_nested
+        and tensor.dim() <= 4
+        and tensor.dtype in _BATCH_DTYPES
+        for tensor in dataset.tensors
+    ):
+        sampler = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
+        return DataLoader(
+            dataset,
+            sampler=BatchSampler(sampler, batch_size, drop_last=False),
+            batch_size=None,
+            collate_fn=_row_major_batch,
+        )
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=False)
+
+
 _DEFAULT_NUM_RANDOM_FEATURES = 1024
 
 _DEVICE_TYPE_DEPRECATION = (
@@ -472,7 +533,8 @@ _DEVICE_TYPE_DEPRECATION = (
 def _expected_laplace_state(settings: dict[str, Any]) -> dict[str, torch.Tensor]:
     """
     The ``_Laplace`` state_dict that ``EquineGP(embedding, **settings)`` builds,
-    feature extractor excluded, as meta tensors (names and shapes, no data).
+    feature extractor excluded, as meta tensors (names and shapes, no data). For a
+    ``num_classes`` of 1, which ``EquineGP`` refuses, the shapes of a one-class model.
 
     Plain arithmetic mirroring ``EquineGP.__init__`` (which always builds ``_Laplace``
     with ``num_gp_features == emb_out_dim`` and normalized GP features),
@@ -545,7 +607,7 @@ class EquineGP(Equine):
         emb_out_dim : int
             The number of deep features from the feature embedding.
         num_classes : int
-            The number of output classes this model predicts.
+            The number of output classes this model predicts, at least 2.
         num_random_features : int
             The dimension of the output of the RandomFourierFeatures operation
         init_temperature : float, optional
@@ -562,10 +624,12 @@ class EquineGP(Equine):
         ------
         ValueError
             If ``emb_out_dim``, ``num_classes`` or ``num_random_features`` is
-            not a positive integer.
+            not a positive integer, or ``num_classes`` is 1.
         """
         _positive_int(emb_out_dim, "emb_out_dim")
         _positive_int(num_classes, "num_classes")
+        if num_classes < 2:
+            raise ValueError(f"num_classes must be at least 2, got {num_classes}.")
         _positive_int(num_random_features, "num_random_features")
         super().__init__(
             embedding_model,
@@ -630,13 +694,13 @@ class EquineGP(Equine):
 
     def train_model(
         self,
-        dataset: Dataset,
+        dataset: Dataset[Any],
         loss_fn: Callable,
         opt: torch.optim.Optimizer,
         num_epochs: int,
         scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
         batch_size: int = 64,
-        validation_dataset: Dataset | None = None,
+        validation_dataset: Dataset[Any] | None = None,
         val_metrics: Iterable[Metric] | None = None,
         vis_support: bool = False,
         support_size: int = 25,
@@ -693,20 +757,13 @@ class EquineGP(Equine):
 
         self.validate_feature_label_names(dataset[0][0].shape[-1], self.num_outputs)
 
-        train_loader = DataLoader(
-            dataset, batch_size=batch_size, shuffle=True, drop_last=False
-        )
+        train_loader = _batch_loader(dataset, batch_size, shuffle=True)
 
         val_loader: DataLoader | None = None
         if validation_dataset is not None:
-            val_loader = DataLoader(
-                validation_dataset,
-                batch_size=batch_size,
-                shuffle=False,
-                drop_last=False,
-            )
+            val_loader = _batch_loader(validation_dataset, batch_size, shuffle=False)
 
-        self.model.set_training_params(len(dataset), batch_size)
+        self.model.set_training_params(len(cast(Sized, dataset)), batch_size)
         val_metrics_outputs: list[list[Any]] | None = None
 
         if validation_dataset is not None and val_metrics is not None:
@@ -749,9 +806,8 @@ class EquineGP(Equine):
                 for i, metric in enumerate(val_metrics):
                     val_metrics_outputs[i].append(metric.compute())
         if vis_support:
-            self.update_support(
-                dataset.tensors[0], dataset.tensors[1], support_size=support_size
-            )
+            tensors = cast(TensorDataset, dataset).tensors
+            self.update_support(tensors[0], tensors[1], support_size=support_size)
 
         _, train_y = dataset[:]
         date_trained = datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
@@ -949,7 +1005,7 @@ class EquineGP(Equine):
     @icontract.require(lambda calibration_lr: calibration_lr > 0.0)
     def calibrate_model(
         self,
-        dataset: torch.utils.data.Dataset,
+        dataset: Dataset[Any],
         num_calibration_epochs: int = 1,
         calibration_lr: float = 0.01,
         calibration_batch_size: int = 256,
@@ -973,16 +1029,14 @@ class EquineGP(Equine):
             Batch size of the calibration data loader.
         """
 
-        calibration_loader = DataLoader(
-            dataset,
-            batch_size=calibration_batch_size,
-            shuffle=True,
-            drop_last=False,
+        calibration_loader = _batch_loader(
+            dataset, calibration_batch_size, shuffle=True
         )
 
-        self.temperature.requires_grad = True
+        temperature = cast(torch.Tensor, self.temperature)
+        temperature.requires_grad = True
         loss_fn = torch.nn.functional.cross_entropy
-        optimizer = torch.optim.Adam([self.temperature], lr=calibration_lr)
+        optimizer = torch.optim.Adam([temperature], lr=calibration_lr)
         for _ in range(num_calibration_epochs):
             for xs, labels in calibration_loader:
                 optimizer.zero_grad()
@@ -990,11 +1044,11 @@ class EquineGP(Equine):
                 labels = labels.to(self.device)
                 with torch.no_grad():
                     logits = self.model(xs)
-                logits = logits / self.temperature
+                logits = logits / temperature
                 loss = loss_fn(logits, labels.to(torch.long))
                 loss.backward()
                 optimizer.step()
-        self.temperature.requires_grad = False
+        temperature.requires_grad = False
 
     def _input_to_model(self, X: torch.Tensor) -> torch.Tensor:
         """
@@ -1122,7 +1176,7 @@ class EquineGP(Equine):
             "emb_out_dim": self.num_deep_features,
             "num_classes": self.num_outputs,
             "num_random_features": self.num_random_features,
-            "init_temperature": self.temperature.item(),
+            "init_temperature": cast(torch.Tensor, self.temperature).item(),
             "device": self.device,
         }
         # The feature extractor is the embedding model, stored separately.
@@ -1155,7 +1209,7 @@ class EquineGP(Equine):
         device: str | None = None,
         *,
         embedding_model: torch.nn.Module | None = None,
-    ) -> Equine:
+    ) -> Self:
         """
         Load a previously saved EquineGP model.
 
@@ -1189,7 +1243,8 @@ class EquineGP(Equine):
             ``python -m equine.upgrade``), or names an unregistered
             architecture. If ``device`` is unavailable here, names an index at
             or above its device count, or lacks a dtype the file holds (float64
-            on MPS: load such a file with ``device="cpu"``).
+            on MPS: load such a file with ``device="cpu"``). If the file's
+            ``num_classes`` is 1.
         """
         model_save = _load_checkpoint_for_device(path, device)
         _refuse_torchscript(model_save, path)
@@ -1201,7 +1256,7 @@ class EquineGP(Equine):
         model_save: dict[str, Any],
         device: str | None = None,
         embedding_model: torch.nn.Module | None = None,
-    ) -> Equine:
+    ) -> Self:
         """
         Rebuild an EquineGP from an already-loaded checkpoint dictionary.
 
@@ -1270,24 +1325,19 @@ class EquineGP(Equine):
 
         eq_model.feature_names = model_save.get("feature_names")
         eq_model.label_names = model_save.get("label_names")
-        eq_model.train_summary = model_save.get("train_summary")
+        eq_model.train_summary = cast(dict[str, Any], model_save.get("train_summary"))
 
         _adopt_stored_dtypes(
             eq_model.model, model_save["laplace_model_save"], "laplace_model_save"
         )
-        eq_model.model.load_state_dict(
-            model_save.get("laplace_model_save"), strict=False
-        )
+        laplace_save = cast(dict[str, Any], model_save.get("laplace_model_save"))
+        eq_model.model.load_state_dict(laplace_save, strict=False)
         # The load_state_dict post hook has already updated _seen_count.
-        eq_model.model.seen_data = (
-            model_save.get("laplace_model_save")
-            .get("seen_data")
-            .to(eq_model.model.precision.device)
+        eq_model.model.seen_data = cast(torch.Tensor, laplace_save.get("seen_data")).to(
+            eq_model.model.precision.device
         )
 
-        eq_model.model.set_training_params(
-            model_save.get("num_data"), model_save.get("train_batch_size")
-        )
+        eq_model.model.set_training_params(num_data, batch_size)
         eq_model.eval()
 
         # load_checkpoint returns CPU tensors; the support goes to the model's device.

@@ -9,7 +9,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from enum import Enum
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import icontract
 import numpy as np
@@ -27,6 +27,7 @@ from .utils import (
     _checked_settings,
     _cholesky_with_jitter,
     _embedding_checkpoint,
+    _EpisodeSampler,
     _get_shuffle_idxs_by_class,
     _input_to_model,
     _label_text,
@@ -46,7 +47,6 @@ from .utils import (
     _require_names,
     _shown,
     _support_from_file,
-    generate_episode,
     generate_support,
     generate_train_summary,
     stratified_train_test_split,
@@ -73,7 +73,7 @@ def _kde_to_state(kde: gaussian_kde) -> dict[str, Any]:
     """Reduce a fitted ``gaussian_kde`` to tensors/scalars for safe saving."""
     return {
         "dataset": torch.as_tensor(kde.dataset).clone(),
-        "bw_factor": float(kde.factor),
+        "bw_factor": float(cast(float, kde.factor)),
     }
 
 
@@ -597,6 +597,33 @@ def _require_examples_per_class(
             )
 
 
+def _require_whole_number_labels(y: torch.Tensor, labels: list[Any], name: str) -> None:
+    """
+    Refuse labels that are not 1-D or not whole numbers.
+
+    Parameters
+    ----------
+    y : torch.Tensor
+        The labels.
+    labels : list[Any]
+        The distinct values in ``y``.
+    name : str
+        What ``y`` is, named in the message.
+
+    Raises
+    ------
+    ValueError
+        If ``y`` is not 1-D, or ``y`` is a floating-point tensor and a value in
+        ``labels`` is not a whole number (a fraction, an infinity or NaN).
+    """
+    if y.dim() != 1:
+        raise ValueError(f"{name} must be 1-D, got shape {tuple(y.shape)}.")
+    if y.is_floating_point():
+        fractional = [label for label in labels if not label.is_integer()]
+        if fractional:
+            raise ValueError(f"{name} must be whole numbers, got {fractional[0]}.")
+
+
 ###############################################
 @beartype
 class EquineProtonet(Equine):
@@ -684,7 +711,7 @@ class EquineProtonet(Equine):
             "temperature", torch.Tensor(self.init_temperature * torch.ones(1))
         )
 
-        self.model: torch.nn.Module = Protonet(
+        self.model: Protonet = Protonet(
             embedding_model,
             self.emb_out_dim,
             self.cov_type,
@@ -702,7 +729,7 @@ class EquineProtonet(Equine):
         ``get_support()`` returns, empty before the first support update.
         Read-only.
         """
-        return cast(Protonet, self.model).support
+        return self.model.support
 
     @property
     def support_embeddings(self) -> OrderedDict[int, torch.Tensor]:
@@ -710,7 +737,7 @@ class EquineProtonet(Equine):
         The embeddings of the support examples, keyed by label; empty before the
         first support update. Read-only.
         """
-        return cast(Protonet, self.model).support_embeddings
+        return self.model.support_embeddings
 
     @property
     def prototypes(self) -> torch.Tensor:
@@ -718,7 +745,7 @@ class EquineProtonet(Equine):
         The class prototypes: the tensor that ``get_prototypes()`` returns, an
         empty tensor before the first support update. Read-only.
         """
-        return cast(Protonet, self.model).__dict__.get("prototypes", torch.Tensor())
+        return self.model.__dict__.get("prototypes", torch.Tensor())
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """
@@ -776,7 +803,8 @@ class EquineProtonet(Equine):
         Parameters
         ----------
         dataset : TensorDataset
-            Input pytorch TensorDataset of training data for model.
+            Input pytorch TensorDataset of training data for model, with at least
+            2 classes.
         num_episodes : int
             The desired number of episodes to use for training.
         calib_frac : float, optional
@@ -784,9 +812,12 @@ class EquineProtonet(Equine):
         support_size : int, optional
             Number of support examples to generate for each class, by default 25.
         way : int, optional
-            Number of classes to train on per episode, by default 3.
+            Number of classes to train on per episode, from 2 to the number of
+            classes in ``dataset`` when ``num_episodes`` is positive, by default 3.
         episode_size : int, optional
-            Number of examples to use per episode, by default 100.
+            Upper bound on the number of query examples per episode, each class
+            contributing up to ``episode_size // way``; at least ``way`` when
+            ``num_episodes`` is positive, by default 100.
         loss_fn : Callable, optional
             A pytorch loss function, eg., torch.nn.CrossEntropyLoss(), by default torch.nn.functional.cross_entropy.
         opt_class : Callable, optional
@@ -808,14 +839,17 @@ class EquineProtonet(Equine):
         Raises
         ------
         ValueError
-            If ``support_size`` is below 2, or the ``calib_frac`` split leaves a
-            class with fewer than 2 calibration examples or too few training
-            examples (more than ``support_size`` when ``num_episodes`` is
-            positive, ``support_size`` otherwise); the model is then unchanged. Also, after
-            training, if a calibration example's embedding or OOD distance holds
-            a NaN or infinite value, or a class's calibration examples all have
-            the same OOD distance; the model is then trained but its outlier
-            scores are not refitted.
+            If ``support_size`` is below 2, ``dataset`` has fewer than 2
+            classes, or its labels are not 1-D or not whole numbers; if
+            ``num_episodes`` is positive and ``way`` is not between 2 and the
+            number of classes, or ``episode_size`` is below ``way``; or if the
+            ``calib_frac`` split leaves a class with fewer than 2 calibration
+            examples or too few training examples (more than ``support_size``
+            when ``num_episodes`` is positive, ``support_size`` otherwise); the
+            model is then unchanged. Also, after training, if a calibration
+            example's embedding or OOD distance holds a NaN or infinite value,
+            or a class's calibration examples all have the same OOD distance;
+            the model is then trained but its outlier scores are not refitted.
         """
         if support_size < 2:
             raise ValueError(
@@ -824,6 +858,22 @@ class EquineProtonet(Equine):
             )
         X, Y = dataset[:]
         labels = torch.unique(Y).tolist()
+        if len(labels) < 2:
+            raise ValueError(
+                f"dataset must hold at least 2 classes, got {len(labels)}."
+            )
+        _require_whole_number_labels(Y, labels, "dataset labels")
+        if num_episodes > 0:
+            if not 2 <= way <= len(labels):
+                raise ValueError(
+                    f"way must be between 2 and the number of classes ({len(labels)}) "
+                    f"when num_episodes is positive, got {way}."
+                )
+            if episode_size < way:
+                raise ValueError(
+                    f"episode_size must be at least way ({way}) when num_episodes "
+                    f"is positive, got {episode_size}."
+                )
 
         self.validate_feature_label_names(X.shape[-1], len(labels))
 
@@ -852,11 +902,12 @@ class EquineProtonet(Equine):
         model_calib_x = _input_to_model(calib_x, self.embedding_model, self.device)
         model_calib_y = calib_y.to(self.device)
 
+        sampler = _EpisodeSampler(train_x, train_y) if num_episodes > 0 else None
         for i in tqdm(range(num_episodes)):
             optimizer.zero_grad()
 
-            support, episode_x, episode_y = generate_episode(
-                train_x, train_y, support_size, way, episode_size
+            support, episode_x, episode_y = cast(_EpisodeSampler, sampler).sample(
+                support_size, way, episode_size
             )
             # Episodes read only the prototypes and the covariance; the
             # global moments are computed by the full-support update below.
@@ -940,7 +991,7 @@ class EquineProtonet(Equine):
             the support, or, in eval mode, the embeddings of ``calib_x`` hold a
             NaN or infinite value.
         """
-        if len(cast(Protonet, self.model).support) == 0:
+        if len(self.model.support) == 0:
             raise ValueError(
                 "No support examples found; call train_model or update_support "
                 "before calibrate_temperature."
@@ -1196,7 +1247,8 @@ class EquineProtonet(Equine):
         support_x : torch.Tensor
             Tensor containing support examples for protonet.
         support_y : torch.Tensor
-            Tensor containing labels for given support examples.
+            Tensor containing labels for given support examples, of at least 2
+            classes.
         *args : Any
             Deprecated: ``calib_frac`` and ``label_names`` passed by position, in
             that order. Emits a ``DeprecationWarning`` and is then handled as the
@@ -1214,11 +1266,12 @@ class EquineProtonet(Equine):
             If ``calib_frac`` is missing, an option is passed both by position and
             by keyword, or more than two options are passed by position.
         ValueError
-            If the ``calib_frac`` split leaves a class with fewer than 2 support
-            or 2 calibration examples, a calibration example's embedding or OOD
-            distance holds a NaN or infinite value, or a class's calibration
-            examples all have the same OOD distance. A failed update leaves the
-            model as it was.
+            If ``support_y`` has fewer than 2 classes, is not 1-D or holds a
+            label that is not a whole number; if the ``calib_frac`` split leaves
+            a class with fewer than 2 support or 2 calibration examples; or if a
+            calibration example's embedding or OOD distance holds a NaN or
+            infinite value, or a class's calibration examples all have the same
+            OOD distance. A failed update leaves the model as it was.
         """
         if len(args) > 2:
             raise TypeError(
@@ -1256,6 +1309,11 @@ class EquineProtonet(Equine):
             )
         with _eval_mode(self):
             all_labels = torch.unique(support_y).tolist()
+            if len(all_labels) < 2:
+                raise ValueError(
+                    f"support_y must hold at least 2 classes, got {len(all_labels)}."
+                )
+            _require_whole_number_labels(support_y, all_labels, "support_y")
             support_x, calib_x, support_y, calib_y = stratified_train_test_split(
                 support_x, support_y, test_size=calib_frac
             )
@@ -1316,7 +1374,7 @@ class EquineProtonet(Equine):
         list[int]
             The support's labels.
         """
-        return list(cast(Protonet, self.model).support_embeddings)
+        return list(self.model.support_embeddings)
 
     @icontract.require(lambda self: len(self.model.prototypes) > 0)
     def get_prototypes(self) -> torch.Tensor:
@@ -1351,7 +1409,7 @@ class EquineProtonet(Equine):
             If the model has no support examples (neither ``train_model`` nor
             ``update_support`` has run).
         """
-        if len(cast(Protonet, self.model).support) == 0:
+        if len(self.model.support) == 0:
             raise RuntimeError(
                 "The model has no support examples to save; call train_model or "
                 "update_support first."
@@ -1396,7 +1454,7 @@ class EquineProtonet(Equine):
         device: str | None = None,
         *,
         embedding_model: torch.nn.Module | None = None,
-    ) -> Equine:
+    ) -> Self:
         """
         Load a previously saved EquineProtonet model.
 
@@ -1430,7 +1488,8 @@ class EquineProtonet(Equine):
             ``python -m equine.upgrade``), or names an unregistered
             architecture. If ``device`` is unavailable here, names an index at
             or above its device count, or lacks a dtype the file holds (float64
-            on MPS: load such a file with ``device="cpu"``).
+            on MPS: load such a file with ``device="cpu"``). If the file's
+            support holds one class.
         """
         model_save = _load_checkpoint_for_device(path, device)
         _refuse_torchscript(model_save, path)
@@ -1442,7 +1501,7 @@ class EquineProtonet(Equine):
         model_save: dict[str, Any],
         device: str | None = None,
         embedding_model: torch.nn.Module | None = None,
-    ) -> Equine:
+    ) -> Self:
         """
         Rebuild an EquineProtonet from an already-loaded checkpoint dictionary.
 
@@ -1474,6 +1533,11 @@ class EquineProtonet(Equine):
             raise ValueError(
                 "Model file's support is empty; an EquineProtonet needs at least one "
                 "labelled support example."
+            )
+        if len(support) == 1:
+            raise ValueError(
+                "Model file's support holds one class; an EquineProtonet needs at "
+                "least 2."
             )
         for label, rows in support.items():
             if rows.shape[0] < 2:
@@ -1535,7 +1599,7 @@ class EquineProtonet(Equine):
         # emb_out_dim must be 1 or the embedding's output width.
         try:
             with torch.no_grad():
-                probe = cast(Protonet, eq_model.model).compute_embeddings(
+                probe = eq_model.model.compute_embeddings(
                     next(iter(support.values()))[:1]
                 )
         except Exception as err:
@@ -1560,6 +1624,6 @@ class EquineProtonet(Equine):
         eq_model.feature_names = model_save.get("feature_names")
         eq_model.label_names = model_save.get("label_names")
         eq_model.outlier_score_kde = outlier_kde
-        eq_model.train_summary = model_save.get("train_summary")
+        eq_model.train_summary = cast(dict[str, Any], model_save.get("train_summary"))
 
         return eq_model

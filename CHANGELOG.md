@@ -221,12 +221,31 @@
   `torch.unique` over all the labels once per class. The random draws are
   the same `torch.randperm` calls, in the same order, so a seed selects the
   same rows (#196, #213).
+- `EquineProtonet.train_model` finds the labels and each class's training
+  examples once per call instead of once per episode. `EquineGP.train_model`
+  (training and validation) and `calibrate_model` read a `TensorDataset` of
+  dense tensors with at most 4 dimensions and of dtype uint8, int8 to int64,
+  float16, bfloat16, float32, float64, complex64 or complex128 one batch at
+  a time instead of one example at a time; subclasses of `TensorDataset`,
+  other tensors and other datasets keep the `DataLoader`.
+  The random draws are the same, so a seed selects the same episodes and
+  batches (#284).
 - In evaluation mode (`predict`, and `forward` after `eval()`), `EquineGP`
   computes only the predictive variance of each example, the diagonal of the
   Laplace predictive covariance, instead of the whole batch-by-batch
   covariance matrix (1 GiB at 16384 rows in float32). Memory grows linearly
   with the batch size and large batches run faster; predictions are equal up
   to floating-point rounding (#181).
+- **Type annotations.** `load` on `Equine`, `EquineGP` and `EquineProtonet`
+  is annotated to return `Self`, so a type checker reads
+  `EquineProtonet.load(path)` as an `EquineProtonet` and `EquineGP.load(path)`
+  as an `EquineGP` (EQUINE 0.1.8 annotated both as returning `Equine`).
+  `EquineProtonet.model` is declared as a `Protonet` instead of a
+  `torch.nn.Module`. The datasets that `EquineGP.train_model` and
+  `EquineGP.calibrate_model` take are declared as `Dataset[Any]` instead of
+  `Dataset`; they accept the same values. pyright reports no errors in `src/`
+  and a 100% type-completeness score for the public API, and CI runs both
+  checks (`tox -e pyright`) (#172, #208, #233).
 
 ### Deprecated
 - `EquineGP.device_type`: read `EquineGP.device` (a `str`) instead. Reading
@@ -362,3 +381,26 @@
   It needs a `dataset` whose `dataset[:]` returns the inputs and labels
   (a `TensorDataset`, a `Subset` of one or a `random_split` part), and
   `vis_support=True` needs a `TensorDataset` (#171).
+- `generate_episode` gave 0-d labels to an episode with a single query
+  example, which its postcondition refused with `IndexError` while contracts
+  are on; the labels now have shape `(n,)`. When `num_episodes` is positive,
+  `EquineProtonet.train_model` raises `ValueError` before training starts
+  unless `way` is between 2 and the number of classes and `episode_size` is at
+  least `way`. Calls that could run before and now raise include `way=1` with
+  a custom `loss_fn`, and a positive `episode_size` below `way` (#280).
+- One-class models could not predict: `EquineProtonet.train_model` and
+  `update_support` failed partway, and a one-class `EquineGP` gave NaN
+  outlier scores, which `predict`'s postcondition refuses while contracts are
+  on. `EquineGP` now raises `ValueError` for a `num_classes` of 1, and
+  `EquineProtonet.train_model` and `update_support` raise it for labels of
+  fewer than 2 classes before the model changes; loading or upgrading a
+  one-class model file raises it too. Calls that could run before and now
+  raise include constructing, training and saving a one-class `EquineGP`,
+  and loading a one-class file (#281).
+- `EquineProtonet.update_support` could merge labels with the same integer
+  part, such as 0 and 0.5, into one class without an error, and so could
+  `train_model` under `python -O`. Both now raise `ValueError` before the
+  model changes when the labels are not 1-D or not whole numbers (NaN and
+  infinities included). Calls that could run before and now raise include
+  those merges and, under `python -O`, `train_model` and `update_support` on
+  labels holding NaN (#289).
